@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><pre id="result" data-status="running">Running…</pre>
+<script type="module">
+import { applyScreenshotDeletion } from '/src/lib/apply-screenshot-deletion.mjs';
+const result=document.querySelector('#result'), name=`els-delete-test-${crypto.randomUUID()}`;
+const open=()=>new Promise((resolve,reject)=>{const r=indexedDB.open(name,1);r.onupgradeneeded=()=>{r.result.createObjectStore('resources',{keyPath:'id'});r.result.createObjectStore('outbox',{keyPath:'id'})};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});
+const write=(db,store,row)=>new Promise((resolve,reject)=>{const tx=db.transaction(store,'readwrite');tx.objectStore(store).put(row);tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error)});
+const read=(db,store,id)=>new Promise((resolve,reject)=>{const tx=db.transaction(store,'readonly'),r=tx.objectStore(store).get(id);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});
+async function run(){const db=await open();try{
+  for(const row of [{id:'confirmed',kind:'image',cloudConfirmed:true},{id:'pending',kind:'image',cloudConfirmed:true},{id:'local',kind:'image'},{id:'pdf',kind:'pdf',cloudConfirmed:true}])await write(db,'resources',row);
+  await write(db,'outbox',{id:'resource:pending',kind:'resource'});
+  const expected=[['confirmed','deleted'],['pending','pending'],['local','unverified'],['pdf','unverified'],['missing','absent']];
+  for(const [id,outcome] of expected)if(await applyScreenshotDeletion(db,id)!==outcome)throw new Error(`unexpected outcome for ${id}`);
+  if(await read(db,'resources','confirmed'))throw new Error('confirmed remote copy was not removed');
+  for(const id of ['pending','local','pdf'])if(!await read(db,'resources',id))throw new Error(`protected resource removed: ${id}`);
+  if(!await read(db,'outbox','resource:pending'))throw new Error('pending upload was removed');
+  await write(db,'resources',{id:'racing',kind:'image',cloudConfirmed:true});
+  const queued=write(db,'outbox',{id:'resource:racing',kind:'resource'});
+  const reconciled=applyScreenshotDeletion(db,'racing');
+  await queued;
+  if(await reconciled!=='pending'||!await read(db,'resources','racing'))throw new Error('concurrent queued upload was not protected');
+  if(await applyScreenshotDeletion(db,'confirmed')!=='absent')throw new Error('replay was not idempotent');
+  return 'PASS: only confirmed screenshot removed; pending and concurrent uploads, unverified image and PDF preserved; replay idempotent.';
+}finally{db.close();await new Promise((resolve,reject)=>{const r=indexedDB.deleteDatabase(name);r.onsuccess=resolve;r.onerror=()=>reject(r.error);r.onblocked=()=>reject(new Error('temporary database blocked'))})}}
+run().then(message=>{result.dataset.status='passed';result.textContent=message}).catch(error=>{result.dataset.status='failed';result.textContent=String(error)});
+</script>

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IndexedDB transaction smoke test</title>
+<body>
+  <h1>IndexedDB transaction smoke test</h1>
+  <pre id="result" data-status="running">Running…</pre>
+  <script type="module">
+    import { readwriteTransaction } from '/src/lib/idb-transaction.mjs';
+
+    const result = document.querySelector('#result');
+    const name = `els-idb-atomic-test-${crypto.randomUUID()}`;
+
+    function openDatabase() {
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open(name, 1);
+        request.onupgradeneeded = () => {
+          request.result.createObjectStore('notes', { keyPath: 'id' });
+          request.result.createObjectStore('outbox', { keyPath: 'id' });
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+
+    function readBoth(database) {
+      return new Promise((resolve, reject) => {
+        const transaction = database.transaction(['notes', 'outbox'], 'readonly');
+        const notesRequest = transaction.objectStore('notes').getAll();
+        const outboxRequest = transaction.objectStore('outbox').getAll();
+        let notes = [];
+        let outbox = [];
+        notesRequest.onsuccess = () => { notes = notesRequest.result; };
+        outboxRequest.onsuccess = () => { outbox = outboxRequest.result; };
+        transaction.oncomplete = () => resolve({ notes, outbox });
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error ?? new Error('Read transaction aborted'));
+      });
+    }
+
+    async function run() {
+      const database = await openDatabase();
+      try {
+        let cloneFailure = false;
+        try {
+          await readwriteTransaction(database, ['notes', 'outbox'], transaction => {
+            transaction.objectStore('notes').put({ id: 'partial-note', body: 'must roll back' });
+            transaction.objectStore('outbox').put({ id: 'bad-queue-item', body: () => 'not cloneable' });
+          }, () => undefined, 'Expected the write to abort');
+        } catch (error) {
+          cloneFailure = error instanceof DOMException && error.name === 'DataCloneError';
+        }
+
+        if (!cloneFailure) throw new Error('Expected a synchronous DataCloneError');
+        const afterFailure = await readBoth(database);
+        if (afterFailure.notes.length !== 0 || afterFailure.outbox.length !== 0) {
+          throw new Error('A partial record committed after the transaction failure');
+        }
+
+        await readwriteTransaction(database, ['notes', 'outbox'], transaction => {
+          transaction.objectStore('notes').put({ id: 'note-1', body: 'complete write' });
+          transaction.objectStore('outbox').put({ id: 'note:unit-1', kind: 'note' });
+        }, () => undefined, 'Valid write failed');
+        const afterSuccess = await readBoth(database);
+        if (afterSuccess.notes.length !== 1 || afterSuccess.outbox.length !== 1) {
+          throw new Error('A successful record/outbox pair did not commit together');
+        }
+        return 'PASS: native IndexedDB rolled back the failing pair and committed the valid pair.';
+      } finally {
+        database.close();
+        await new Promise((resolve, reject) => {
+          const request = indexedDB.deleteDatabase(name);
+          request.onsuccess = resolve;
+          request.onerror = () => reject(request.error);
+          request.onblocked = () => reject(new Error('Temporary test database is blocked'));
+        });
+      }
+    }
+
+    run().then(message => {
+      result.dataset.status = 'passed';
+      result.textContent = message;
+    }).catch(error => {
+      result.dataset.status = 'failed';
+      result.textContent = `FAIL: ${error instanceof Error ? error.message : String(error)}`;
+    });
+  </script>
+</body>
+</html>

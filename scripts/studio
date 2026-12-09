@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+PROJECT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$PROJECT_DIR"
+NODE_DIR="${NODE_DIR:-$(dirname "$(command -v node 2>/dev/null || echo /usr/local/bin/node)")}"
+FALLBACK_PNPM="${FALLBACK_PNPM:-$(command -v pnpm 2>/dev/null || echo pnpm)}"
+if ! command -v node >/dev/null 2>&1 && [ -x "$NODE_DIR/node" ]; then
+  PATH="$NODE_DIR:$PATH"
+  export PATH
+fi
+if command -v pnpm >/dev/null 2>&1; then
+  PNPM_COMMAND="$(command -v pnpm)"
+elif [ -x "$FALLBACK_PNPM" ]; then
+  PNPM_COMMAND="$FALLBACK_PNPM"
+else
+  echo "Install Node.js 20+ and pnpm, then run ./scripts/studio dev" >&2
+  exit 1
+fi
+exec "$PNPM_COMMAND" "$@"

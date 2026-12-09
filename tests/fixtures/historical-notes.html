@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Historical notes backup</title>
+<pre id="result" data-status="running">Running…</pre>
+<script type="module">
+  import { localStore } from '/src/lib/localStore.ts';
+  import { createBackupArchive, readBackupArchive } from '/src/lib/backup-archive.mjs';
+  const result=document.querySelector('#result');
+  const older={id:'old',unitId:'u1',body:'earlier',updatedAt:'2026-10-27T00:00:00.000Z'};
+  const newer={id:'new',unitId:'u1',body:'later',updatedAt:'2026-10-28T00:00:00.000Z'};
+  const scope=()=>`fixture-${crypto.randomUUID()}`;
+  const empty={books:[],progress:[],resources:[]};
+  async function run(){
+    localStore.setScope(scope());
+    await localStore.restoreBackupData({...empty,notes:[older,newer]});
+    const original=await localStore.allNotes();
+    if(original.length!==2)throw new Error('historical notes were lost');
+    const backup=await createBackupArchive({...empty,notes:original});
+    const decoded=await readBackupArchive(backup.blob);
+    localStore.setScope(scope());
+    const restored=await localStore.restoreBackupData({...empty,notes:decoded.manifest.notes});
+    if(restored.added.notes!==2)throw new Error('backup failed to restore both notes');
+    const collision=await localStore.restoreBackupData({...empty,notes:[{...older,unitId:'other',body:'must not overwrite'}]});
+    if(collision.added.notes!==0)throw new Error('conflicting note ID was not skipped');
+    await localStore.applySyncSnapshot({...empty,notes:[{id:'cloud-id',unitId:'u1',body:'cloud newer',updatedAt:'2026-10-29T00:00:00.000Z'}]});
+    const final=await localStore.allNotes();
+    if(final.length!==2 || final.find(n=>n.id==='old')?.body!=='earlier' || final.find(n=>n.id==='new')?.body!=='cloud newer')throw new Error('cloud merge changed IDs or discarded history');
+    return 'PASS: historical notes backed up and restored; ID collision skipped; cloud merge kept local IDs.';
+  }
+  run().then(message=>{result.dataset.status='passed';result.textContent=message})
+    .catch(error=>{result.dataset.status='failed';result.textContent=String(error)});
+</script>
+</html>

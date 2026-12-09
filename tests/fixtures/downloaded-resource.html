@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Downloaded screenshot transaction</title>
+<pre id="result" data-status="running">Running…</pre>
+<script type="module">
+  import { saveDownloadedResource, confirmUploadedResource } from '/src/lib/downloaded-resource.mjs';
+
+  const result = document.querySelector('#result');
+  const name = `els-download-test-${crypto.randomUUID()}`;
+  const remote = id => ({ id, unitId:'unit', kind:'image', name:'image.png', mime:'image/png', blob:new Blob(['remote']), createdAt:new Date().toISOString() });
+  const open = () => new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('resources', {keyPath:'id'});
+      request.result.createObjectStore('outbox', {keyPath:'id'});
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const write = (db, store, row) => new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).put(row);
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error);
+  });
+  const read = (db, key, store='resources') => new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  async function run() {
+    const db = await open();
+    try {
+      await write(db, 'resources', {...remote('existing'), blob:new Blob(['local'])});
+      if (await saveDownloadedResource(db, remote('existing'))) throw new Error('overwrote an existing resource');
+      if (await (await read(db, 'existing')).blob.text() !== 'local') throw new Error('local bytes changed');
+      await write(db, 'outbox', {id:'delete-attachment:deleted', kind:'delete-attachment'});
+      if (await saveDownloadedResource(db, remote('deleted'))) throw new Error('restored a pending deletion');
+      if (await read(db, 'deleted')) throw new Error('deleted resource exists');
+      if (!await saveDownloadedResource(db, remote('new'))) throw new Error('new screenshot not inserted');
+      if (await (await read(db, 'new')).blob.text() !== 'remote') throw new Error('new bytes incorrect');
+      if ((await read(db, 'new')).cloudConfirmed !== true) throw new Error('downloaded screenshot was not confirmed');
+      if ((await read(db, 'existing')).cloudConfirmed) throw new Error('existing local bytes were incorrectly confirmed');
+      await write(db, 'resources', remote('uploaded'));
+      const uploaded={id:'resource:uploaded',kind:'resource',revision:'v1'};
+      await write(db, 'outbox', uploaded);
+      if (!await confirmUploadedResource(db,uploaded)) throw new Error('uploaded revision not confirmed');
+      if (!(await read(db,'uploaded')).cloudConfirmed || await read(db,'resource:uploaded','outbox')) throw new Error('confirmation and queue removal did not commit together');
+      await write(db, 'resources', remote('newer'));
+      await write(db, 'outbox', {id:'resource:newer',kind:'resource',revision:'v2'});
+      if (await confirmUploadedResource(db,{id:'resource:newer',kind:'resource',revision:'v1'})) throw new Error('stale upload confirmed a newer revision');
+      if ((await read(db,'newer')).cloudConfirmed || !(await read(db,'resource:newer','outbox'))) throw new Error('newer upload was not preserved');
+      await write(db, 'outbox', {id:'resource:missing',kind:'resource',revision:'v1'});
+      if (await confirmUploadedResource(db,{id:'resource:missing',kind:'resource',revision:'v1'})) throw new Error('missing file was confirmed');
+      if (!(await read(db,'resource:missing','outbox'))) throw new Error('missing file queue was removed');
+      return 'PASS: downloads confirmed only when inserted; exact upload revision confirmed atomically; newer and missing records preserved.';
+    } finally {
+      db.close();
+      await new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase(name);
+        request.onsuccess = resolve;
+        request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error('temporary database is blocked'));
+      });
+    }
+  }
+  run().then(message => { result.dataset.status='passed'; result.textContent=message; })
+    .catch(error => { result.dataset.status='failed'; result.textContent=String(error); });
+</script>
+</html>
